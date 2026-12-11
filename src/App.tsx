@@ -56,6 +56,7 @@ function App() {
   const [mode] = usePersistedState<"compress" | "convert">("refinish:mode", "compress");
   const [convertFormat] = usePersistedState("refinish:convertFormat", "webp");
   const [scaleFactor] = usePersistedState("refinish:scaleFactor", 0);
+  const [keepMetadata] = usePersistedState("refinish:keepMetadata", true);
   const [settleComplete, setSettleComplete] = useState(false);
 
   const handleDrop = useCallback((paths: string[]) => {
@@ -83,10 +84,11 @@ function App() {
       outputFormat: mode === "convert" ? convertFormat : "original",
       quality,
       scaleFactor,
+      keepMetadata,
     }).finally(() => {
       compressingRef.current = false;
     });
-  }, [mode, convertFormat, quality, scaleFactor]);
+  }, [mode, convertFormat, quality, scaleFactor, keepMetadata]);
 
   useEffect(() => {
     const unlisten: (() => void)[] = [];
@@ -111,7 +113,7 @@ function App() {
     listen<FileProgress>("compression-progress", (event) => {
       const { index, result } = event.payload;
       setCompressingFiles((prev) =>
-        prev.map((f, i) => (i === index ? { ...f, done: true, warning: result.warning } : f))
+        prev.map((f, i) => (i === index ? { ...f, done: true, warning: result.error ?? result.warning } : f))
       );
     }).then((u) => {
       cancel = u;
@@ -196,7 +198,7 @@ function App() {
               >
                 {isDragOver
                   ? "JPEG, PNG, WebP, AVIF"
-                  : "Drop images \u00b7 JPEG, PNG, WebP, AVIF"}
+                  : "Drop images \u00b7 JPEG, PNG, WebP, AVIF \u00b7 Originals go to the Trash"}
               </p>
             </div>
           </div>
@@ -213,6 +215,7 @@ function App() {
                 ? `Convert to ${convertFormat.toUpperCase()} \u00b7 Quality ${quality}`
                 : `Compress \u00b7 Quality ${quality}`}
               {scaleFactor === 1 ? " \u00b7 Original upscale" : scaleFactor > 1 ? ` \u00b7 ${scaleFactor}\u00d7 upscale` : ""}
+              {keepMetadata ? "" : " \u00b7 Strip metadata"}
             </span>
             <button
               onClick={openSettings}

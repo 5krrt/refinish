@@ -1,9 +1,16 @@
-use image::{DynamicImage, GenericImageView, ImageEncoder};
+mod metadata;
+#[cfg(test)]
+mod tests;
+
+use image::metadata::Orientation;
+use image::{DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, ImageReader};
+use metadata::Metadata;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
+use std::io::Cursor;
 use std::panic::catch_unwind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
 #[cfg(target_os = "macos")]
@@ -212,7 +219,7 @@ struct FileProgress {
 
 // Everything the UI needs to show per-file results. Sent both as an event
 // (during compression) and as the final return value (when all files are done).
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CompressionResult {
     path: String,
@@ -225,6 +232,31 @@ struct CompressionResult {
     warning: Option<String>,
 }
 
+impl CompressionResult {
+    fn failed(path: &str, name: &str, original_size: u64, error: String) -> Self {
+        CompressionResult {
+            path: path.to_string(),
+            name: name.to_string(),
+            original_size,
+            compressed_size: 0,
+            savings_percent: 0.0,
+            success: false,
+            error: Some(error),
+            warning: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompressOptions {
+    /// "original" keeps each file's format; otherwise jpg / png / webp / avif
+    output_format: String,
+    quality: u8,
+    scale_factor: u32,
+    /// Carry EXIF, XMP and IPTC into the output. The colour profile is kept either way.
+    keep_metadata: bool,
+}
+
 // Main entry point from the frontend. Files are compressed in parallel via rayon
 // inside a blocking task so we don't choke Tauri's async runtime. Each file fires
 // a progress event as it finishes — the UI picks these up to update individual bars.
@@ -235,13 +267,20 @@ async fn compress_images(
     output_format: String,
     quality: u8,
     scale_factor: u32,
+    keep_metadata: Option<bool>,
 ) -> Result<Vec<CompressionResult>, String> {
+    let opts = CompressOptions {
+        output_format,
+        quality,
+        scale_factor,
+        keep_metadata: keep_metadata.unwrap_or(true),
+    };
     tokio::task::spawn_blocking(move || -> Vec<CompressionResult> {
         let mut indexed: Vec<(usize, CompressionResult)> = file_paths
             .par_iter()
             .enumerate()
             .map(|(i, p)| {
-                let result = compress_single(p, &output_format, quality, scale_factor);
+                let result = compress_file(p, &opts, &move_to_trash);
                 let _ = app.emit(
                     "compression-progress",
                     FileProgress {
@@ -270,10 +309,36 @@ fn resize_if_needed(img: DynamicImage, scale_factor: u32) -> DynamicImage {
     img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3)
 }
 
-// Pipeline for a single file: decode → resize → re-encode to a temp file → compare sizes → swap.
-// If the result isn't smaller we bail, so we never make things worse. The original gets
-// moved to the system trash (not permanently deleted) so users can recover if needed.
-fn compress_single(path: &str, output_format: &str, quality: u8, scale_factor: u32) -> CompressionResult {
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    let mut ctx = trash::TrashContext::new();
+    #[cfg(target_os = "macos")]
+    ctx.set_delete_method(DeleteMethod::NsFileManager);
+    ctx.delete(path).map_err(|e| e.to_string())
+}
+
+// Decodes the file once, reading its metadata on the way. In strip mode only the colour
+// profile is kept, because dropping it would change how the colours look.
+fn decode_with_metadata(bytes: &[u8], keep_metadata: bool) -> Result<(DynamicImage, Orientation, Metadata), String> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Cannot decode image: {}", e))?
+        .into_decoder()
+        .map_err(|e| format!("Cannot decode image: {}", e))?;
+    let meta = Metadata::read(bytes, &mut decoder)?;
+    let meta = if keep_metadata { meta } else { meta.color_only() };
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let img = DynamicImage::from_decoder(decoder).map_err(|e| format!("Cannot decode image: {}", e))?;
+    Ok((img, orientation, meta))
+}
+
+// Pipeline for a single file: decode → orient/resize → re-encode with metadata to a temp
+// file → compare sizes → swap. If the result isn't smaller we bail, so we never make things
+// worse. `discard_original` disposes of the replaced file: the app moves it to the Trash.
+fn compress_file(
+    path: &str,
+    opts: &CompressOptions,
+    discard_original: &dyn Fn(&Path) -> Result<(), String>,
+) -> CompressionResult {
     let original_path = PathBuf::from(path);
     let name = original_path
         .file_name()
@@ -282,19 +347,9 @@ fn compress_single(path: &str, output_format: &str, quality: u8, scale_factor: u
 
     let original_size = match fs::metadata(&original_path) {
         Ok(m) => m.len(),
-        Err(e) => {
-            return CompressionResult {
-                path: path.to_string(),
-                name,
-                original_size: 0,
-                compressed_size: 0,
-                savings_percent: 0.0,
-                success: false,
-                error: Some(format!("Cannot read file: {}", e)),
-                warning: None,
-            };
-        }
+        Err(e) => return CompressionResult::failed(path, &name, 0, format!("Cannot read file: {}", e)),
     };
+    let fail = |e: String| CompressionResult::failed(path, &name, original_size, e);
 
     let ext = original_path
         .extension()
@@ -302,14 +357,14 @@ fn compress_single(path: &str, output_format: &str, quality: u8, scale_factor: u
         .unwrap_or_default();
 
     // "original" means keep the same format, just make it smaller
-    let effective_format = match output_format {
+    let effective_format = match opts.output_format.as_str() {
         "original" => ext.as_str(),
         other => other,
     };
 
     // Don't rename .jpeg to .jpg or vice versa — keep whatever the user had
     let output_ext = match effective_format {
-        "jpg" | "jpeg" => ext.as_str(),
+        "jpg" | "jpeg" if matches!(ext.as_str(), "jpg" | "jpeg") => ext.as_str(),
         other => other,
     };
 
@@ -326,79 +381,62 @@ fn compress_single(path: &str, output_format: &str, quality: u8, scale_factor: u
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    let tmp_path = original_path
-        .parent()
-        .unwrap_or(&original_path)
-        .join(format!(".{}.tmp", name));
+    // Converting photo.jpg to webp must not clobber a photo.webp that's already there
+    if is_converting && final_path.exists() {
+        return fail(format!("{} already exists", final_name));
+    }
 
-    // Decode image once, resize if needed, then pass to format-specific encoders
-    let img = match image::open(&original_path) {
-        Ok(img) => img,
-        Err(e) => {
-            return CompressionResult {
-                path: path.to_string(),
-                name,
-                original_size,
-                compressed_size: 0,
-                savings_percent: 0.0,
-                success: false,
-                error: Some(format!("Cannot decode image: {}", e)),
-                warning: None,
-            };
-        }
+    let bytes = match fs::read(&original_path) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("Cannot read file: {}", e)),
     };
+    let (mut img, orientation, mut meta) = match decode_with_metadata(&bytes, opts.keep_metadata) {
+        Ok(decoded) => decoded,
+        Err(e) => return fail(e),
+    };
+    drop(bytes);
+
+    // JPEG output that keeps the EXIF keeps its orientation tag, so the pixels stay as stored
+    // (byte-identical metadata, and the embedded thumbnail still matches). Every other output
+    // gets upright pixels and an orientation tag reset to "normal".
+    let is_jpeg_out = matches!(effective_format, "jpg" | "jpeg");
+    if !(is_jpeg_out && opts.keep_metadata) && orientation != Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+        meta.clear_orientation();
+    }
 
     let (orig_w, orig_h) = img.dimensions();
-    let (img, exif_warning) = if scale_factor == 1 {
+    let (img, exif_warning) = if opts.scale_factor == 1 {
         resize_to_original(img, path)
     } else {
-        (resize_if_needed(img, scale_factor), None)
+        (resize_if_needed(img, opts.scale_factor), None)
     };
     let was_resized = (orig_w, orig_h) != img.dimensions();
 
-    let compress_result = match effective_format {
-        "jpg" | "jpeg" => compress_jpeg(&img, &tmp_path, quality),
-        "png" => compress_png(&img, &tmp_path, quality),
-        "webp" => compress_webp(&img, &tmp_path, quality),
-        "avif" => compress_avif(&img, &tmp_path, quality),
+    let encoded = match effective_format {
+        "jpg" | "jpeg" => encode_jpeg(&img, opts.quality).and_then(|j| meta.embed_in_jpeg(&j)),
+        "png" => encode_png(&img, opts.quality).and_then(|p| meta.embed_in_png(&p)),
+        "webp" => encode_webp(&img, opts.quality).and_then(|w| meta.embed_in_webp(&w, img.width(), img.height())),
+        "avif" => encode_avif(&img, opts.quality),
         _ => Err(format!("Unsupported format: .{}", ext)),
     };
-
-    if let Err(e) = compress_result {
-        let _ = fs::remove_file(&tmp_path);
-        return CompressionResult {
-            path: path.to_string(),
-            name,
-            original_size,
-            compressed_size: 0,
-            savings_percent: 0.0,
-            success: false,
-            error: Some(e),
-            warning: None,
-        };
-    }
-
-    let compressed_size = match fs::metadata(&tmp_path) {
-        Ok(m) => m.len(),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return CompressionResult {
-                path: path.to_string(),
-                name,
-                original_size,
-                compressed_size: 0,
-                savings_percent: 0.0,
-                success: false,
-                error: Some(format!("Cannot read compressed file: {}", e)),
-                warning: None,
-            };
-        }
+    let encoded = match encoded {
+        Ok(e) => e,
+        Err(e) => return fail(e),
     };
 
+    let metadata_warning = (effective_format == "avif" && !meta.is_empty())
+        .then(|| "AVIF output doesn't keep metadata or the colour profile".to_string());
+    let warning = match (exif_warning, metadata_warning) {
+        (Some(a), Some(b)) => Some(format!("{} · {}", a, b)),
+        (a, b) => a.or(b),
+    };
+
+    let compressed_size = encoded.len() as u64;
+
     // No point replacing a file with something the same size or bigger,
-    // but skip this guard when the user explicitly requested a resize
+    // but skip this guard when the user explicitly requested a resize or conversion
     if !is_converting && !was_resized && compressed_size >= original_size {
-        let _ = fs::remove_file(&tmp_path);
         return CompressionResult {
             path: path.to_string(),
             name,
@@ -407,43 +445,28 @@ fn compress_single(path: &str, output_format: &str, quality: u8, scale_factor: u
             savings_percent: 0.0,
             success: true,
             error: None,
-            warning: exif_warning,
+            warning,
         };
     }
 
-    let trash_result = {
-        let mut ctx = trash::TrashContext::new();
-        #[cfg(target_os = "macos")]
-        ctx.set_delete_method(DeleteMethod::NsFileManager);
-        ctx.delete(&original_path)
-    };
-
-    if let Err(e) = trash_result {
+    let tmp_path = original_path
+        .parent()
+        .unwrap_or(&original_path)
+        .join(format!(".{}.tmp", name));
+    if let Err(e) = fs::write(&tmp_path, &encoded) {
         let _ = fs::remove_file(&tmp_path);
-        return CompressionResult {
-            path: path.to_string(),
-            name,
-            original_size,
-            compressed_size: 0,
-            savings_percent: 0.0,
-            success: false,
-            error: Some(format!("Cannot trash original: {}", e)),
-            warning: None,
-        };
+        return fail(format!("Cannot write compressed file: {}", e));
     }
+    drop(encoded);
 
-    if let Err(e) = fs::rename(&tmp_path, &final_path) {
-        return CompressionResult {
-            path: path.to_string(),
-            name,
-            original_size,
-            compressed_size: 0,
-            savings_percent: 0.0,
-            success: false,
-            error: Some(format!("Cannot replace original: {}", e)),
-            warning: None,
-        };
-    }
+    let warning = match put_in_place(&original_path, &tmp_path, &final_path, discard_original) {
+        Ok(None) => warning,
+        Ok(Some(w)) => Some(warning.map_or(w.clone(), |prev| format!("{} · {}", prev, w))),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return fail(e);
+        }
+    };
 
     let savings_percent = (1.0 - compressed_size as f64 / original_size as f64) * 100.0;
 
@@ -455,33 +478,92 @@ fn compress_single(path: &str, output_format: &str, quality: u8, scale_factor: u
         savings_percent,
         success: true,
         error: None,
-        warning: exif_warning,
+        warning,
     }
 }
 
-// Headless entry for scripts (used by refinish-cli). Unlike compress_single this never
-// touches the input: no resize, no in-place swap, no trashing — it just writes a
-// mozjpeg-encoded copy to `output` and returns its size. Metadata isn't carried over,
-// so callers that need EXIF/ICC should copy those segments back themselves.
-pub fn compress_jpeg_to(input: &std::path::Path, output: &std::path::Path, quality: u8) -> Result<u64, String> {
-    let img = image::open(input).map_err(|e| format!("Cannot decode image: {}", e))?;
-    compress_jpeg(&img, &output.to_path_buf(), quality.clamp(1, 100))?;
-    fs::metadata(output)
-        .map(|m| m.len())
-        .map_err(|e| format!("Cannot read compressed file: {}", e))
+// Moves the finished temp file into place and disposes of the original, in an order where a
+// failure at any step leaves the original where it was (or puts it back). Returns a warning
+// for the one non-fatal case: converted, but the original couldn't be trashed.
+fn put_in_place(
+    original: &Path,
+    tmp: &Path,
+    final_path: &Path,
+    discard_original: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    if final_path != original {
+        // Converting: the new file gets its own name. hard_link refuses to overwrite, so a file
+        // that appeared since the earlier check is safe too.
+        if fs::hard_link(tmp, final_path).is_ok() {
+            let _ = fs::remove_file(tmp);
+        } else if final_path.exists() {
+            return Err(format!("{} already exists", final_path.display()));
+        } else {
+            fs::rename(tmp, final_path).map_err(|e| format!("Cannot write converted file: {}", e))?;
+        }
+        return Ok(discard_original(original)
+            .err()
+            .map(|e| format!("Original kept: couldn't move it to the Trash ({})", e)));
+    }
+
+    // Replacing in place. Keep a second link to the original's data first, so that if the
+    // rename fails after the original has gone to the Trash it can be put straight back.
+    let name = original.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let keep = original.with_file_name(format!(".{}.refinish-keep", name));
+    let _ = fs::remove_file(&keep);
+    if fs::hard_link(original, &keep).is_err() {
+        // Filesystems without hard links (FAT, exFAT) get a full copy instead
+        fs::copy(original, &keep).map_err(|e| format!("Cannot back up original: {}", e))?;
+    }
+
+    if let Err(e) = discard_original(original) {
+        let _ = fs::remove_file(&keep);
+        return Err(format!("Cannot trash original: {}", e));
+    }
+
+    if let Err(e) = fs::rename(tmp, original) {
+        return Err(match fs::rename(&keep, original) {
+            Ok(()) => format!("Cannot replace original ({}); it was put back", e),
+            Err(e2) => format!(
+                "Cannot replace original ({}) or put it back ({}); it is in the Trash and at {}",
+                e, e2, keep.display()
+            ),
+        });
+    }
+    let _ = fs::remove_file(&keep);
+    Ok(None)
+}
+
+// Headless entry for scripts (used by refinish-cli). Unlike the app this never touches the
+// input: no resize, no in-place swap, no trashing — it just writes a mozjpeg-encoded copy to
+// `output` and returns its size. With `keep_metadata` the input's EXIF, XMP, IPTC and ICC
+// segments are copied in byte for byte. Without it the output has no metadata and the pixels
+// are left as stored (not rotated), which callers that splice the segments back rely on.
+pub fn compress_jpeg_to(input: &Path, output: &Path, quality: u8, keep_metadata: bool) -> Result<u64, String> {
+    let bytes = fs::read(input).map_err(|e| format!("Cannot read file: {}", e))?;
+    let quality = quality.clamp(1, 100);
+    let jpeg = if keep_metadata {
+        let (img, _, meta) = decode_with_metadata(&bytes, true)?;
+        meta.embed_in_jpeg(&encode_jpeg(&img, quality)?)?
+    } else {
+        let img = image::load_from_memory(&bytes).map_err(|e| format!("Cannot decode image: {}", e))?;
+        encode_jpeg(&img, quality)?
+    };
+    fs::write(output, &jpeg).map_err(|e| format!("Cannot write compressed file: {}", e))?;
+    Ok(jpeg.len() as u64)
 }
 
 // Quality is user-configurable (50-100). For lossy formats it maps directly
 // to encoder quality; for PNG it controls the oxipng optimization preset.
 
-fn compress_jpeg(img: &DynamicImage, output: &PathBuf, quality: u8) -> Result<(), String> {
+fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     let rgb = img.to_rgb8();
     let (width, height) = rgb.dimensions();
     let pixels = rgb.as_raw();
 
     // mozjpeg can panic on malformed input so we catch that rather
     // than letting it take down the whole app
-    let jpeg_bytes = catch_unwind(|| {
+    catch_unwind(|| {
         let mut comp = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
         comp.set_size(width as usize, height as usize);
         comp.set_quality(quality as f32);
@@ -491,52 +573,40 @@ fn compress_jpeg(img: &DynamicImage, output: &PathBuf, quality: u8) -> Result<()
         comp.finish_compress();
         comp.data_to_vec().expect("Failed to get JPEG data")
     })
-    .map_err(|_| "MozJPEG compression failed".to_string())?;
-
-    fs::write(output, jpeg_bytes).map_err(|e| format!("Cannot write compressed file: {}", e))
+    .map_err(|_| "MozJPEG compression failed".to_string())
 }
 
-fn compress_png(img: &DynamicImage, output: &PathBuf, quality: u8) -> Result<(), String> {
-    // oxipng needs a file path, so save the (possibly resized) image to a tmp file first
-    let tmp_png = output.with_extension("tmp.png");
-    img.save(&tmp_png)
-        .map_err(|e| format!("Cannot write temp PNG: {}", e))?;
-
-    let in_file = oxipng::InFile::Path(tmp_png.clone());
-    let out_file = oxipng::OutFile::from_path(output.clone());
+fn encode_png(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let mut png = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| format!("Cannot encode PNG: {}", e))?;
     // Map quality to oxipng preset: higher quality = less aggressive (preset 1),
     // lower quality = more aggressive compression (preset 4)
     let preset = if quality >= 90 { 1 } else if quality >= 70 { 2 } else if quality >= 50 { 3 } else { 4 };
-    let result = oxipng::optimize(&in_file, &out_file, &oxipng::Options::from_preset(preset))
-        .map(|_| ())
-        .map_err(|e| format!("OxiPNG optimization failed: {}", e));
-
-    let _ = fs::remove_file(&tmp_png);
-    result
+    oxipng::optimize_from_memory(&png, &oxipng::Options::from_preset(preset))
+        .map_err(|e| format!("OxiPNG optimization failed: {}", e))
 }
 
-fn compress_webp(img: &DynamicImage, output: &PathBuf, quality: u8) -> Result<(), String> {
+fn encode_webp(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();
     let encoder = webp::Encoder::from_rgba(rgba.as_raw(), width, height);
-    let memory = encoder.encode(quality as f32);
-    fs::write(output, &*memory).map_err(|e| format!("Cannot write compressed file: {}", e))
+    Ok(encoder.encode(quality as f32).to_vec())
 }
 
-fn compress_avif(img: &DynamicImage, output: &PathBuf, quality: u8) -> Result<(), String> {
+fn encode_avif(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();
-    let file =
-        fs::File::create(output).map_err(|e| format!("Cannot create output file: {}", e))?;
-    let writer = std::io::BufWriter::new(file);
-    image::codecs::avif::AvifEncoder::new_with_speed_quality(writer, 10, quality)
+    let mut out = Vec::new();
+    image::codecs::avif::AvifEncoder::new_with_speed_quality(&mut out, 10, quality)
         .write_image(
             rgba.as_raw(),
             width,
             height,
             image::ExtendedColorType::Rgba8,
         )
-        .map_err(|e| format!("AVIF encoding failed: {}", e))
+        .map_err(|e| format!("AVIF encoding failed: {}", e))?;
+    Ok(out)
 }
 
 // Boot up the Tauri app — registers plugins and exposes our commands to the frontend
