@@ -24,6 +24,10 @@ const APP13: u8 = 0xED;
 
 // A JPEG segment's length field is 16 bits and counts itself, so a payload tops out here
 const MAX_SEGMENT_PAYLOAD: usize = 0xFFFF - 2;
+// ICC payload per APP2 segment, after the signature and the index/count bytes
+const ICC_PER_SEGMENT: usize = MAX_SEGMENT_PAYLOAD - ICC_SIG.len() - 2;
+// Extended XMP payload per APP1 segment, after the signature, GUID, total length and offset
+const XMP_EXT_PER_SEGMENT: usize = MAX_SEGMENT_PAYLOAD - XMP_EXT_SIG.len() - 32 - 8;
 
 #[derive(Default, Clone, Debug)]
 pub struct Metadata {
@@ -34,24 +38,43 @@ pub struct Metadata {
     /// TIFF stream, without the "Exif\0\0" prefix
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<Vec<u8>>,
+    /// Parts the decoder couldn't read ("colour profile", "EXIF", "XMP"). They're skipped
+    /// rather than failing the whole file.
+    pub unreadable: Vec<&'static str>,
 }
 
 impl Metadata {
     /// Reads metadata from `bytes`, the whole source file, using its already-created decoder.
-    pub fn read(bytes: &[u8], decoder: &mut impl ImageDecoder) -> Result<Metadata, String> {
-        let err = |what: &str, e: image::ImageError| format!("Cannot read {}: {}", what, e);
-        let mut meta = Metadata {
-            jpeg_segments: jpeg_metadata_segments(bytes),
-            icc: decoder.icc_profile().map_err(|e| err("colour profile", e))?,
-            exif: decoder.exif_metadata().map_err(|e| err("EXIF", e))?,
-            xmp: decoder.xmp_metadata().map_err(|e| err("XMP", e))?,
+    /// A part that can't be read (a corrupt XMP chunk, say) is left out and noted in
+    /// `unreadable`: it shouldn't stop the pixels from being compressed.
+    pub fn read(bytes: &[u8], decoder: &mut impl ImageDecoder) -> Metadata {
+        let mut unreadable = Vec::new();
+        let mut get = |what, r: image::ImageResult<Option<Vec<u8>>>| {
+            r.unwrap_or_else(|_| {
+                unreadable.push(what);
+                None
+            })
         };
+        let icc = get("colour profile", decoder.icc_profile());
+        let exif = get("EXIF", decoder.exif_metadata());
+        let xmp = get("XMP", decoder.xmp_metadata());
+        let mut meta = Metadata { jpeg_segments: jpeg_metadata_segments(bytes), icc, exif, xmp, unreadable };
         // Pixels always come out as RGB, so a CMYK (or other non-RGB) profile would be wrong
         if meta.icc.as_deref().is_some_and(|icc| !is_rgb_profile(icc)) {
             meta.icc = None;
             meta.jpeg_segments.retain(|s| !is_icc_segment(s));
         }
-        Ok(meta)
+        meta
+    }
+
+    /// Whether `bytes`, the source this was read from, holds anything besides a colour
+    /// profile that strip mode would remove. Strip mode must write its output when this is
+    /// true, even if the output isn't smaller.
+    pub fn has_more_than_colour(&self, bytes: &[u8]) -> bool {
+        self.exif.is_some()
+            || self.xmp.is_some()
+            || self.unreadable.iter().any(|w| *w != "colour profile")
+            || has_removable_metadata(bytes)
     }
 
     /// Only the colour profile: what "strip metadata" keeps, since dropping the profile
@@ -62,7 +85,38 @@ impl Metadata {
             icc: self.icc,
             exif: None,
             xmp: None,
+            unreadable: self.unreadable.into_iter().filter(|w| *w == "colour profile").collect(),
         }
+    }
+
+    /// Whether JPEG output will hold the EXIF, and with it the orientation tag. When it
+    /// won't, the caller must rotate the pixels upright instead.
+    pub fn jpeg_carries_exif(&self) -> bool {
+        if self.jpeg_segments.is_empty() {
+            self.exif.as_ref().is_some_and(|e| EXIF_SIG.len() + e.len() <= MAX_SEGMENT_PAYLOAD)
+        } else {
+            self.jpeg_segments.iter().any(|s| s[1] == APP1 && s[4..].starts_with(EXIF_SIG))
+        }
+    }
+
+    /// What `format` output will be missing, as messages for the user.
+    pub fn losses(&self, format: &str) -> Vec<String> {
+        let is_jpeg = matches!(format, "jpg" | "jpeg");
+        let mut out = Vec::new();
+        // A JPEG source's segments go to JPEG output verbatim, whatever the decoder made of them
+        let verbatim = is_jpeg && !self.jpeg_segments.is_empty();
+        if !verbatim && !self.unreadable.is_empty() {
+            out.push(format!("Couldn't read the {}, so it wasn't kept", self.unreadable.join(", ")));
+        }
+        if is_jpeg && self.jpeg_segments.is_empty() {
+            if self.exif.is_some() && !self.jpeg_carries_exif() {
+                out.push("EXIF too large for JPEG, not kept".into());
+            }
+            if self.icc.as_ref().is_some_and(|icc| icc_segment_count(icc) > 255) {
+                out.push("Colour profile too large for JPEG, not kept".into());
+            }
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -121,10 +175,9 @@ impl Metadata {
         }
         if let Some(icc) = &self.icc {
             // Large profiles span several APP2 segments, each tagged with its 1-based index and the count
-            let per = MAX_SEGMENT_PAYLOAD - ICC_SIG.len() - 2;
-            let count = icc.len().div_ceil(per);
+            let count = icc_segment_count(icc);
             if (1..=255).contains(&count) {
-                for (i, chunk) in icc.chunks(per).enumerate() {
+                for (i, chunk) in icc.chunks(ICC_PER_SEGMENT).enumerate() {
                     segs.push(segment(APP2, &[ICC_SIG, &[(i + 1) as u8, count as u8], chunk]));
                 }
             }
@@ -132,6 +185,8 @@ impl Metadata {
         if let Some(xmp) = &self.xmp {
             if XMP_SIG.len() + xmp.len() <= MAX_SEGMENT_PAYLOAD {
                 segs.push(segment(APP1, &[XMP_SIG, xmp]));
+            } else {
+                segs.extend(extended_xmp_segments(xmp));
             }
         }
         segs
@@ -258,6 +313,23 @@ impl Metadata {
 /// (APP1), ICC profile (APP2) and IPTC (APP13). Other APP2 data such as Sony's MPF is left
 /// out: its offsets point at preview images the re-encoded file won't have.
 pub(crate) fn jpeg_metadata_segments(data: &[u8]) -> Vec<Vec<u8>> {
+    jpeg_header_segments(data)
+        .into_iter()
+        .filter(|(marker, seg)| {
+            let payload = &seg[4..];
+            match *marker {
+                APP1 => [EXIF_SIG, XMP_SIG, XMP_EXT_SIG].iter().any(|s| payload.starts_with(s)),
+                APP2 => payload.starts_with(ICC_SIG),
+                APP13 => payload.starts_with(IPTC_SIG),
+                _ => false,
+            }
+        })
+        .map(|(_, seg)| seg.to_vec())
+        .collect()
+}
+
+// Every segment before the image data, as (marker, whole segment including marker and length)
+fn jpeg_header_segments(data: &[u8]) -> Vec<(u8, &[u8])> {
     let mut out = Vec::new();
     if !data.starts_with(&[0xFF, 0xD8]) {
         return out;
@@ -277,17 +349,124 @@ pub(crate) fn jpeg_metadata_segments(data: &[u8]) -> Vec<Vec<u8>> {
         if len < 2 || end > data.len() {
             break;
         }
-        let payload = &data[i + 4..end];
-        let keep = match marker {
-            APP1 => [EXIF_SIG, XMP_SIG, XMP_EXT_SIG].iter().any(|s| payload.starts_with(s)),
-            APP2 => payload.starts_with(ICC_SIG),
-            APP13 => payload.starts_with(IPTC_SIG),
-            _ => false,
-        };
-        if keep {
-            out.push(data[i..end].to_vec());
-        }
+        out.push((marker, &data[i..end]));
         i = end;
+    }
+    out
+}
+
+// Anything in the source's container that describes the photo or its owner, beyond a colour
+// profile: what strip mode promises to remove. Errs towards yes, since a yes only means the
+// stripped file gets written even when it isn't smaller.
+fn has_removable_metadata(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_header_segments(bytes).iter().any(|(marker, seg)| match *marker {
+            APP2 => !seg[4..].starts_with(ICC_SIG),
+            0xEE => !seg[4..].starts_with(b"Adobe"), // APP14 "Adobe" only flags the colour transform
+            0xE1..=0xEF | 0xFE => true,               // APP1–APP15 and comments
+            _ => false,
+        });
+    }
+    if bytes.starts_with(PNG_SIG) {
+        let mut i = PNG_SIG.len();
+        while i + 8 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+            if matches!(&bytes[i + 4..i + 8], b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt" | b"tIME") {
+                return true;
+            }
+            i = i.saturating_add(12).saturating_add(len);
+        }
+        return false;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut i = 12;
+        while i + 8 <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+            if matches!(&bytes[i..i + 4], b"EXIF" | b"XMP ") {
+                return true;
+            }
+            i = i.saturating_add(8).saturating_add(len).saturating_add(len & 1);
+        }
+    }
+    false
+}
+
+fn icc_segment_count(icc: &[u8]) -> usize {
+    icc.len().div_ceil(ICC_PER_SEGMENT)
+}
+
+// XMP too big for one APP1 segment, written the way the XMP spec (part 3) lays it out: a
+// small main packet whose xmpNote:HasExtendedXMP names the MD5 of the full packet, which
+// follows in extension segments, each carrying that GUID, the full length and its offset.
+// Readers merge the two, so the whole original packet survives.
+fn extended_xmp_segments(xmp: &[u8]) -> Vec<Vec<u8>> {
+    let ext = xmp_without_wrapper(xmp);
+    let guid: String = md5(ext).iter().map(|b| format!("{:02X}", b)).collect();
+    let main = format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+         <rdf:Description rdf:about=\"\" xmlns:xmpNote=\"http://ns.adobe.com/xmp/note/\" xmpNote:HasExtendedXMP=\"{}\"/>\
+         </rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>",
+        guid
+    );
+    let total = (ext.len() as u32).to_be_bytes();
+    let mut segs = vec![segment(APP1, &[XMP_SIG, main.as_bytes()])];
+    for (k, chunk) in ext.chunks(XMP_EXT_PER_SEGMENT).enumerate() {
+        let offset = ((k * XMP_EXT_PER_SEGMENT) as u32).to_be_bytes();
+        segs.push(segment(APP1, &[XMP_EXT_SIG, guid.as_bytes(), &total, &offset, chunk]));
+    }
+    segs
+}
+
+// The extended part is the x:xmpmeta element without the <?xpacket?> wrapper around it
+fn xmp_without_wrapper(xmp: &[u8]) -> &[u8] {
+    let find = |needle: &[u8]| xmp.windows(needle.len()).position(|w| w == needle);
+    let start = find(b"<x:xmpmeta").or_else(|| find(b"<x:xapmeta"));
+    let end = [&b"</x:xmpmeta>"[..], b"</x:xapmeta>"]
+        .iter()
+        .find_map(|close| xmp.windows(close.len()).rposition(|w| w == *close).map(|p| p + close.len()));
+    match (start, end) {
+        (Some(s), Some(e)) if s < e => &xmp[s..e],
+        _ => xmp,
+    }
+}
+
+// MD5 (RFC 1321), needed only to name extended XMP
+pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+    let k: Vec<u32> = (0..64).map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32).collect();
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
+
+    let mut h: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for block in msg.chunks(64) {
+        let m: Vec<u32> = block.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let [mut a, mut b, mut c, mut d] = h;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[(i / 16) * 4 + i % 4]));
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 16];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
     out
 }
