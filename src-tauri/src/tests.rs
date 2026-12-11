@@ -235,7 +235,7 @@ fn cmyk_profile_is_dropped_because_pixels_come_out_rgb() {
         &encode_jpeg(&pixels(), 90).unwrap(),
         &[seg(0xE2, &[b"ICC_PROFILE\0", &[1, 1], &icc(300, b"CMYK")])],
     );
-    let (_, _, meta) = decode_with_metadata(&jpeg, true).unwrap();
+    let meta = decode_with_metadata(&jpeg, true).unwrap().meta;
     assert!(meta.icc.is_none());
     assert_eq!(meta.embed_in_jpeg(&encode_jpeg(&pixels(), 80).unwrap()).unwrap(), encode_jpeg(&pixels(), 80).unwrap());
 }
@@ -323,4 +323,134 @@ fn cli_copies_metadata_only_when_asked() {
         assert_eq!(image::open(dir.path(f)).unwrap().dimensions(), (64, 32));
     }
     assert_eq!(fs::read(&input).unwrap(), src.bytes);
+}
+
+// A plain 64×32 PNG with `chunks` (type, data) inserted right after IHDR
+fn png_with_chunks(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut png = Vec::new();
+    let img = pixels().to_rgb8();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(img.as_raw(), 64, 32, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let after_ihdr = 8 + 12 + 13;
+    let mut out = png[..after_ihdr].to_vec();
+    for (kind, data) in chunks {
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend_from_slice(*kind);
+        out.extend_from_slice(data);
+        let mut h = crc32fast::Hasher::new();
+        h.update(*kind);
+        h.update(data);
+        out.extend(h.finalize().to_be_bytes());
+    }
+    out.extend_from_slice(&png[after_ihdr..]);
+    out
+}
+
+fn uncompressed_xmp_itxt(xmp: &[u8]) -> Vec<u8> {
+    let mut d = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+    d.extend_from_slice(xmp);
+    d
+}
+
+#[test]
+fn strip_writes_output_even_when_it_is_not_smaller() {
+    let dir = TempDir::new("strip-bigger");
+    let src = splice(&encode_jpeg(&pixels(), 40).unwrap(), &[seg(0xE1, &[b"Exif\0\0", &exif_tiff(1)])]);
+    let photo = dir.path("photo.jpg");
+    fs::write(&photo, &src).unwrap();
+
+    // q100 re-encode of a q40 file comes out bigger, but the EXIF must still go
+    let r = compress_file(photo.to_str().unwrap(), &opts("original", 100, false), &dir.trash());
+    assert!(r.success, "{:?}", r);
+    assert!(r.compressed_size >= r.original_size, "fixture should not shrink: {:?}", r);
+    let out = fs::read(&photo).unwrap();
+    assert!(jpeg_metadata_segments(&out).is_empty());
+    assert!(!contains(&out, b"Arnav Lande"));
+    assert!(dir.0.join("trash/photo.jpg").exists());
+
+    // Nothing to strip: the not-smaller guard still leaves the file alone
+    let bare = encode_jpeg(&pixels(), 40).unwrap();
+    fs::write(&photo, &bare).unwrap();
+    let r = compress_file(photo.to_str().unwrap(), &opts("original", 100, false), &|_| Err("must not trash".into()));
+    assert!(r.success && r.compressed_size == r.original_size, "{:?}", r);
+    assert_eq!(fs::read(&photo).unwrap(), bare);
+}
+
+#[test]
+fn png_to_jpeg_with_oversize_exif_rotates_pixels_instead() {
+    let dir = TempDir::new("big-exif");
+    let mut exif = exif_tiff(8);
+    exif.resize(70_000, 0); // padding after the IFD data, as big maker notes would add
+    let photo = dir.path("shot.png");
+    fs::write(&photo, png_with_chunks(&[(b"eXIf", exif)])).unwrap();
+
+    let r = compress_file(photo.to_str().unwrap(), &opts("jpg", 80, true), &dir.trash());
+    assert!(r.success, "{:?}", r);
+    assert!(r.warning.as_deref().unwrap_or("").contains("EXIF too large"), "{:?}", r);
+    let out = dir.path("shot.jpg");
+    let (_, exif_out, _, dims) = decoder_metadata(&out);
+    assert!(exif_out.is_none());
+    // The tag couldn't come along, so the pixels were turned upright: orientation 8 → 32×64
+    assert_eq!(dims, (32, 64));
+}
+
+#[test]
+fn png_to_jpeg_with_large_xmp_uses_extended_xmp() {
+    let dir = TempDir::new("big-xmp");
+    let body = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmp:Rating="5" crs:History="{}"/></rdf:RDF></x:xmpmeta>"#,
+        "h".repeat(150_000)
+    );
+    let xmp = format!("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>{}<?xpacket end=\"w\"?>", body);
+    let photo = dir.path("edit.png");
+    fs::write(&photo, png_with_chunks(&[(b"iTXt", uncompressed_xmp_itxt(xmp.as_bytes()))])).unwrap();
+
+    let r = compress_file(photo.to_str().unwrap(), &opts("jpg", 80, true), &dir.trash());
+    assert!(r.success && r.warning.is_none(), "{:?}", r);
+
+    let segs = jpeg_metadata_segments(&fs::read(dir.path("edit.jpg")).unwrap());
+    let guid: String = crate::metadata::md5(body.as_bytes()).iter().map(|b| format!("{:02X}", b)).collect();
+    let main = segs.iter().find(|s| s[4..].starts_with(b"http://ns.adobe.com/xap/1.0/\0")).unwrap();
+    assert!(contains(main, format!(r#"xmpNote:HasExtendedXMP="{}""#, guid).as_bytes()));
+
+    // Reassemble the extension segments from their offsets: it must be the whole packet
+    let mut whole = vec![0u8; body.len()];
+    let ext: Vec<_> = segs.iter().filter(|s| s[4..].starts_with(b"http://ns.adobe.com/xmp/extension/\0")).collect();
+    assert_eq!(ext.len(), 3);
+    for s in ext {
+        let p = &s[4 + 35..];
+        assert_eq!(&p[..32], guid.as_bytes());
+        assert_eq!(u32::from_be_bytes(p[32..36].try_into().unwrap()) as usize, body.len());
+        let offset = u32::from_be_bytes(p[36..40].try_into().unwrap()) as usize;
+        whole[offset..offset + p.len() - 40].copy_from_slice(&p[40..]);
+    }
+    assert_eq!(whole, body.as_bytes());
+}
+
+#[test]
+fn unreadable_metadata_is_skipped_not_fatal() {
+    // iTXt claiming zlib compression over bytes that aren't zlib
+    let mut bad_xmp = b"XML:com.adobe.xmp\0\x01\x00\0\0".to_vec();
+    bad_xmp.extend_from_slice(b"definitely not zlib");
+    for keep in [true, false] {
+        let dir = TempDir::new("bad-xmp");
+        let photo = dir.path("art.png");
+        fs::write(&photo, png_with_chunks(&[(b"iTXt", bad_xmp.clone())])).unwrap();
+
+        let r = compress_file(photo.to_str().unwrap(), &opts("jpg", 80, keep), &dir.trash());
+        assert!(r.success, "keep={}: {:?}", keep, r);
+        assert!(dir.path("art.jpg").exists());
+        // Only keep mode promised the XMP, so only it says it couldn't
+        assert_eq!(r.warning.as_deref() == Some("Couldn't read the XMP, so it wasn't kept"), keep, "{:?}", r);
+    }
+}
+
+#[test]
+fn md5_matches_known_digests() {
+    let hex = |d: &[u8]| crate::metadata::md5(d).iter().map(|b| format!("{:02x}", b)).collect::<String>();
+    assert_eq!(hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+    assert_eq!(hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(hex(b"The quick brown fox jumps over the lazy dog"), "9e107d9d372bb6826bd81d3542a419d6");
+    assert_eq!(hex(&[b'a'; 1000]), "cabe45dcc9ae5b66ba86600cca6b8ba8");
 }

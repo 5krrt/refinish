@@ -316,19 +316,28 @@ fn move_to_trash(path: &Path) -> Result<(), String> {
     ctx.delete(path).map_err(|e| e.to_string())
 }
 
+struct Decoded {
+    img: DynamicImage,
+    orientation: Orientation,
+    meta: Metadata,
+    /// The source holds metadata beyond a colour profile, which strip mode removes
+    has_removable_metadata: bool,
+}
+
 // Decodes the file once, reading its metadata on the way. In strip mode only the colour
 // profile is kept, because dropping it would change how the colours look.
-fn decode_with_metadata(bytes: &[u8], keep_metadata: bool) -> Result<(DynamicImage, Orientation, Metadata), String> {
+fn decode_with_metadata(bytes: &[u8], keep_metadata: bool) -> Result<Decoded, String> {
     let mut decoder = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("Cannot decode image: {}", e))?
         .into_decoder()
         .map_err(|e| format!("Cannot decode image: {}", e))?;
-    let meta = Metadata::read(bytes, &mut decoder)?;
+    let meta = Metadata::read(bytes, &mut decoder);
+    let has_removable_metadata = meta.has_more_than_colour(bytes);
     let meta = if keep_metadata { meta } else { meta.color_only() };
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let img = DynamicImage::from_decoder(decoder).map_err(|e| format!("Cannot decode image: {}", e))?;
-    Ok((img, orientation, meta))
+    Ok(Decoded { img, orientation, meta, has_removable_metadata })
 }
 
 // Pipeline for a single file: decode → orient/resize → re-encode with metadata to a temp
@@ -390,17 +399,18 @@ fn compress_file(
         Ok(b) => b,
         Err(e) => return fail(format!("Cannot read file: {}", e)),
     };
-    let (mut img, orientation, mut meta) = match decode_with_metadata(&bytes, opts.keep_metadata) {
+    let Decoded { mut img, orientation, mut meta, has_removable_metadata } = match decode_with_metadata(&bytes, opts.keep_metadata) {
         Ok(decoded) => decoded,
         Err(e) => return fail(e),
     };
     drop(bytes);
 
     // JPEG output that keeps the EXIF keeps its orientation tag, so the pixels stay as stored
-    // (byte-identical metadata, and the embedded thumbnail still matches). Every other output
-    // gets upright pixels and an orientation tag reset to "normal".
+    // (byte-identical metadata, and the embedded thumbnail still matches). Every other output,
+    // including JPEG whose EXIF can't come along, gets upright pixels and an orientation tag
+    // reset to "normal".
     let is_jpeg_out = matches!(effective_format, "jpg" | "jpeg");
-    if !(is_jpeg_out && opts.keep_metadata) && orientation != Orientation::NoTransforms {
+    if !(is_jpeg_out && meta.jpeg_carries_exif()) && orientation != Orientation::NoTransforms {
         img.apply_orientation(orientation);
         meta.clear_orientation();
     }
@@ -425,18 +435,20 @@ fn compress_file(
         Err(e) => return fail(e),
     };
 
-    let metadata_warning = (effective_format == "avif" && !meta.is_empty())
-        .then(|| "AVIF output doesn't keep metadata or the colour profile".to_string());
-    let warning = match (exif_warning, metadata_warning) {
-        (Some(a), Some(b)) => Some(format!("{} · {}", a, b)),
-        (a, b) => a.or(b),
-    };
+    let mut warnings: Vec<String> = exif_warning.into_iter().collect();
+    if effective_format == "avif" && !meta.is_empty() {
+        warnings.push("AVIF output doesn't keep metadata or the colour profile".into());
+    }
+    warnings.extend(meta.losses(effective_format));
+    let warning = (!warnings.is_empty()).then(|| warnings.join(" · "));
 
     let compressed_size = encoded.len() as u64;
 
-    // No point replacing a file with something the same size or bigger,
-    // but skip this guard when the user explicitly requested a resize or conversion
-    if !is_converting && !was_resized && compressed_size >= original_size {
+    // No point replacing a file with something the same size or bigger, but skip this guard
+    // when the user explicitly requested a resize or conversion, or asked for metadata to be
+    // stripped and the source has some: keeping the original would keep its location too.
+    let strips_metadata = !opts.keep_metadata && has_removable_metadata;
+    if !is_converting && !was_resized && !strips_metadata && compressed_size >= original_size {
         return CompressionResult {
             path: path.to_string(),
             name,
@@ -543,8 +555,8 @@ pub fn compress_jpeg_to(input: &Path, output: &Path, quality: u8, keep_metadata:
     let bytes = fs::read(input).map_err(|e| format!("Cannot read file: {}", e))?;
     let quality = quality.clamp(1, 100);
     let jpeg = if keep_metadata {
-        let (img, _, meta) = decode_with_metadata(&bytes, true)?;
-        meta.embed_in_jpeg(&encode_jpeg(&img, quality)?)?
+        let d = decode_with_metadata(&bytes, true)?;
+        d.meta.embed_in_jpeg(&encode_jpeg(&d.img, quality)?)?
     } else {
         let img = image::load_from_memory(&bytes).map_err(|e| format!("Cannot decode image: {}", e))?;
         encode_jpeg(&img, quality)?
