@@ -17,6 +17,7 @@ function Settings() {
   const [mode, setMode] = usePersistedState<"compress" | "convert">("refinish:mode", "compress");
   const [convertFormat, setConvertFormat] = usePersistedState("refinish:convertFormat", "webp");
   const [scaleFactor, setScaleFactor] = usePersistedState("refinish:scaleFactor", 0);
+  const [keepMetadata, setKeepMetadata] = usePersistedState("refinish:keepMetadata", true);
   const [showFormats, setShowFormats] = useState(mode === "convert");
   const [formatsExiting, setFormatsExiting] = useState(false);
 
@@ -139,7 +140,7 @@ function Settings() {
               ORIGINAL
             </span>
             <div className="pointer-events-none absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-48 rounded bg-gf-surface/90 backdrop-blur px-3 py-2 text-xs text-gf-text-secondary opacity-0 group-hover:opacity-100 transition-opacity duration-200 text-center">
-              Resize to camera&apos;s native resolution using EXIF metadata. Works with photos from recognized cameras.
+              Upscales smaller images to the camera&apos;s native resolution (read from EXIF), so files get bigger. Works with photos from recognized cameras.
             </div>
           </button>
           <span className="font-condensed text-xs tracking-wide text-gf-text-secondary ml-auto">SCALE</span>
@@ -176,6 +177,23 @@ function Settings() {
               ))}
             </div>
           )}
+        </div>
+        <div className="flex items-center gap-3 mb-4">
+          <span className="font-condensed text-xs tracking-wide text-gf-text-secondary">METADATA</span>
+          <button
+            className={`font-condensed text-xs tracking-wide transition-colors duration-300 ${keepMetadata ? "text-gf-verdigris" : "text-gf-text-secondary"}`}
+            onClick={() => setKeepMetadata(true)}
+            title="Keep capture details, copyright, ratings, keywords and the colour profile"
+          >
+            KEEP
+          </button>
+          <button
+            className={`font-condensed text-xs tracking-wide transition-colors duration-300 ${!keepMetadata ? "text-gf-verdigris" : "text-gf-text-secondary"}`}
+            onClick={() => setKeepMetadata(false)}
+            title="Remove camera, location, copyright and rating info. The colour profile is kept and photos are rotated upright."
+          >
+            STRIP
+          </button>
         </div>
         <div className="flex items-center gap-4">
           <div className="flex-1">

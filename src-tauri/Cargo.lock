@@ -3547,8 +3547,10 @@ dependencies = [
 name = "refinish"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "image",
  "kamadak-exif",
+ "miniz_oxide",
  "mozjpeg",
  "oxipng",
  "rayon",

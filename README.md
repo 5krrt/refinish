@@ -12,7 +12,7 @@ Refinish is a cross-platform desktop app for compressing and converting images. 
 - Quality slider with before/after preview
 - Format conversion (JPEG/PNG to WebP/AVIF)
 - Batch processing with progress indicator
-- Selective metadata stripping
+- Selective metadata stripping (keep-all is the default; a strip-all option exists, GPS-only is planned)
 - 2x upscaling via ESPCN (planned)
 
 ## Tech Stack
